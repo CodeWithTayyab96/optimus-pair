@@ -26,6 +26,10 @@
  *   - Numbers are NOT rejected by libphonenumber. +923701609799 is a real
  *     Pakistani number whose 370 prefix validators do not recognise, and
  *     the bot already rejected it once on that basis. WhatsApp decides.
+ * v1.0.1: trust proxy is on (Render's router was everyone’s IP, so all
+ *   visitors shared one rate-limit bucket), repeat clicks for the same
+ *   number reuse the waiting session, and failed sessions free their slot
+ *   after 60 seconds instead of sitting in the limit for 15 minutes.
  */
 const crypto = require('crypto');
 const express = require('express');
@@ -45,11 +49,18 @@ const PORT = process.env.PORT || 3000;
 const SESSIONS_ROOT = path.join(__dirname, 'sessions');
 const LINKED_KEEP_MS = 10 * 60 * 1000;
 const WAITING_KEEP_MS = 15 * 60 * 1000;
-const MAX_ACTIVE_PER_IP = 3;
+const FAILED_KEEP_MS = 60 * 1000;
+const PAIR_TIMEOUT_MS = 120 * 1000;
+const MAX_ACTIVE_PER_IP = 5;
 
 fs.mkdirSync(SESSIONS_ROOT, { recursive: true });
 
 const app = express();
+// Render terminates TLS at its router, so without this every visitor looks
+// like the same IP (the router's) and they all share one rate-limit bucket.
+// That was the "Too many active pairings" error: a few clicks, from anyone,
+// filled the bucket for everybody. Trust the router's X-Forwarded-For.
+app.set('trust proxy', 1);
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -93,6 +104,14 @@ async function sendCredsToSelf(s) {
   });
 }
 
+function failSession(s, message) {
+  if (!s || s.status !== 'waiting') return;
+  s.status = 'failed';
+  s.error = message;
+  s.failedAt = Date.now();
+  setTimeout(() => deleteSession(s.id), FAILED_KEEP_MS);
+}
+
 async function startPairing({ id, phone, method, ip }) {
   const dir = path.join(SESSIONS_ROOT, id);
   fs.mkdirSync(dir, { recursive: true });
@@ -123,6 +142,16 @@ async function startPairing({ id, phone, method, ip }) {
   s.sock = sock;
   sock.ev.on('creds.update', saveCreds);
 
+  // If WhatsApp never answers with a code or a QR, do not leave the session
+  // waiting for 15 minutes blocking the limit. Fail it and free the slot.
+  setTimeout(() => {
+    const cur = sessions.get(id);
+    if (!cur || cur.status !== 'waiting') return;
+    if (!cur.code && !cur.qr) {
+      failSession(cur, 'WhatsApp did not answer in time. Try again.');
+    }
+  }, PAIR_TIMEOUT_MS);
+
   if (method === 'code') {
     setTimeout(async () => {
       const cur = sessions.get(id);
@@ -132,8 +161,7 @@ async function startPairing({ id, phone, method, ip }) {
         code = code?.match(/.{1,4}/g)?.join('-') || code;
         cur.code = code;
       } catch (err) {
-        cur.status = 'failed';
-        cur.error = `Could not request a pairing code: ${err.message}`;
+        failSession(cur, `Could not request a pairing code: ${err.message}`);
       }
     }, 3000);
   }
@@ -165,10 +193,13 @@ async function startPairing({ id, phone, method, ip }) {
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (cur.status === 'linked') return;
+      // A close before linking means this socket is dead, Baileys does not
+      // reconnect it on its own, so a QR or code from it would be useless.
+      // Fail fast and free the slot instead of waiting out the 15 minutes.
       if (code === DisconnectReason.loggedOut) {
-        cur.status = 'failed';
-        cur.error = 'WhatsApp rejected the link. Delete and try again with the correct number.';
-        setTimeout(() => deleteSession(id), 60 * 1000);
+        failSession(cur, 'WhatsApp rejected the link. Check the number and try again.');
+      } else {
+        failSession(cur, 'Connection to WhatsApp closed before linking. Try again.');
       }
     }
   });
@@ -183,18 +214,30 @@ app.post('/api/pair', async (req, res) => {
   }
 
   const ip = req.ip || 'unknown';
-  const active = (activeByIp.get(ip) || []).filter((id) => sessions.has(id));
-  if (active.length >= MAX_ACTIVE_PER_IP) {
+  const ids = activeByIp.get(ip) || [];
+  const waiting = ids
+    .map((id) => sessions.get(id))
+    .filter((s) => s && s.status === 'waiting');
+
+  // Clicking again for the same number must reuse the session that is already
+  // waiting, not open another one. Every click used to mint a fresh socket
+  // and each one sat in the limit for 15 minutes.
+  const existing = waiting.find((s) => s.phone === phone && s.method === method);
+  if (existing) {
+    return res.json({ sessionId: existing.id, reused: true });
+  }
+
+  if (waiting.length >= MAX_ACTIVE_PER_IP) {
     return res.status(429).json({ error: 'Too many active pairings from this address. Wait for one to finish or expire.' });
   }
 
   const id = crypto.randomUUID().slice(0, 8);
   sessions.set(id, {
     id, phone, method, ip, status: 'waiting',
-    code: null, qr: null, error: null, sock: null,
+    code: null, qr: null, error: null, sock: null, failedAt: null,
     dir: path.join(SESSIONS_ROOT, id), createdAt: Date.now(), linkedAt: null,
   });
-  activeByIp.set(ip, [...active, id]);
+  activeByIp.set(ip, [...ids, id]);
 
   try {
     await startPairing({ id, phone, method, ip });
@@ -225,7 +268,8 @@ setInterval(() => {
   for (const [id, s] of sessions) {
     const age = now - s.createdAt;
     if (s.status === 'linked' && now - (s.linkedAt || s.createdAt) > LINKED_KEEP_MS) deleteSession(id);
-    else if (s.status !== 'linked' && age > WAITING_KEEP_MS) deleteSession(id);
+    else if (s.status === 'failed' && s.failedAt && now - s.failedAt > FAILED_KEEP_MS) deleteSession(id);
+    else if (s.status !== 'linked' && s.status !== 'failed' && age > WAITING_KEEP_MS) deleteSession(id);
   }
 }, 60 * 1000);
 
