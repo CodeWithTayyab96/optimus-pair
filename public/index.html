@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optimus Bot - WhatsApp Linker</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; justify-content: center; padding: 32px 16px; }
+  .card { width: 100%; max-width: 480px; background: #1e293b; border-radius: 16px; padding: 28px 24px; text-align: center; }
+  h1 { margin: 0 0 4px; font-size: 24px; }
+  p.sub { margin: 0 0 20px; color: #94a3b8; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 20px; }
+  .tabs button { flex: 1; padding: 10px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; border-radius: 10px; cursor: pointer; font-size: 15px; }
+  .tabs button.active { background: #2563eb; border-color: #2563eb; }
+  input { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; font-size: 16px; margin-bottom: 12px; }
+  button.primary { width: 100%; padding: 12px; border: 0; border-radius: 10px; background: #22c55e; color: #052e16; font-size: 16px; font-weight: 700; cursor: pointer; }
+  button.primary:disabled { opacity: .5; cursor: default; }
+  #code { font-size: 32px; letter-spacing: 4px; font-weight: 800; margin: 20px 0 4px; min-height: 40px; }
+  #qrImg { max-width: 260px; margin: 16px auto 4px; display: none; border-radius: 12px; background: #fff; padding: 8px; }
+  #status { color: #94a3b8; min-height: 20px; margin: 8px 0; }
+  #status.ok { color: #4ade80; }
+  #status.err { color: #f87171; }
+  .steps { text-align: left; color: #94a3b8; font-size: 14px; line-height: 1.7; margin-top: 20px; }
+  #download { display: none; margin-top: 16px; background: #2563eb; color: #fff; text-decoration: none; padding: 12px; border-radius: 10px; font-weight: 700; }
+  footer { margin-top: 20px; color: #64748b; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Optimus Bot Pair Code</h1>
+  <p class="sub">Link your WhatsApp device</p>
+  <div class="tabs">
+    <button id="tabCode" class="active" type="button">Pair Code</button>
+    <button id="tabQr" type="button">QR Code</button>
+  </div>
+  <input id="number" type="tel" placeholder="WhatsApp number with country code, e.g. 923701609799" autocomplete="off">
+  <button id="go" class="primary" type="button">Get Pair Code</button>
+  <div id="code"></div>
+  <img id="qrImg" alt="QR Code">
+  <div id="status">Your pair code will appear here</div>
+  <a id="download" href="#">Download creds.json</a>
+  <div class="steps" id="steps">
+    <div>1. Enter your WhatsApp number with country code.</div>
+    <div>2. Open WhatsApp, Settings, Linked Devices, Link a Device.</div>
+    <div>3. Tap "Link with phone number instead" and enter the code, or scan the QR.</div>
+    <div>4. creds.json will arrive in your own WhatsApp DM. Upload it into the bot session folder and start the bot.</div>
+  </div>
+  <footer>Optimus Bot | Session file is deleted from this server 10 minutes after linking.</footer>
+</div>
+<script>
+let method = 'code';
+let sessionId = null;
+let timer = null;
+const $ = (id) => document.getElementById(id);
+$('tabCode').onclick = () => { method = 'code'; $('tabCode').classList.add('active'); $('tabQr').classList.remove('active'); $('go').textContent = 'Get Pair Code'; $('qrImg').style.display = 'none'; };
+$('tabQr').onclick = () => { method = 'qr'; $('tabQr').classList.add('active'); $('tabCode').classList.remove('active'); $('go').textContent = 'Show QR Code'; $('code').textContent = ''; };
+$('go').onclick = async () => {
+  const number = $('number').value.replace(/[^0-9]/g, '');
+  if (number.length < 10 || number.length > 15) { setStatus('Enter a number with country code, digits only.', 'err'); return; }
+  $('go').disabled = true;
+  setStatus(method === 'code' ? 'Requesting pair code...' : 'Generating QR code...', '');
+  $('code').textContent = '';
+  $('qrImg').style.display = 'none';
+  $('download').style.display = 'none';
+  try {
+    const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ number, method }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Request failed');
+    sessionId = d.sessionId;
+    clearInterval(timer);
+    timer = setInterval(poll, 3000);
+    poll();
+  } catch (e) {
+    setStatus(e.message, 'err');
+    $('go').disabled = false;
+  }
+};
+async function poll() {
+  if (!sessionId) return;
+  try {
+    const r = await fetch('/api/status/' + sessionId);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Session expired');
+    if (d.code) { $('code').textContent = d.code; setStatus('Enter this code in WhatsApp, Linked Devices.', ''); }
+    if (d.qr) { $('qrImg').src = d.qr; $('qrImg').style.display = 'block'; setStatus('Scan this QR code with your WhatsApp app.', ''); }
+    if (d.status === 'linked') {
+      clearInterval(timer);
+      setStatus('Linked. creds.json was sent to your WhatsApp DM. You can also download it here.', 'ok');
+      const dl = $('download');
+      dl.href = '/api/download/' + sessionId;
+      dl.style.display = 'block';
+      $('go').disabled = false;
+    }
+    if (d.status === 'failed') {
+      clearInterval(timer);
+      setStatus(d.error || 'Pairing failed.', 'err');
+      $('go').disabled = false;
+    }
+  } catch (e) {
+    clearInterval(timer);
+    setStatus(e.message, 'err');
+    $('go').disabled = false;
+  }
+}
+function setStatus(t, cls) { const el = $('status'); el.textContent = t; el.className = cls || ''; }
+</script>
+</body>
+</html>
